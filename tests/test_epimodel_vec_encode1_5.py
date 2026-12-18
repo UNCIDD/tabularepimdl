@@ -87,7 +87,7 @@ def test_current_state_round_trips_to_original_values():
 
 def test_model_post_init_moves_n_and_t_to_end_of_column_order():
     model = EpiModel_Vec_Encode_1_5(init_state=_init_state(), rules=[[_transition_rule()]])
-    assert model._init_state_col_order[-2:] == ["N", "T"]
+    assert list(model.current_state().columns[-2:]) == ["N", "T"]
 
 
 # ---------------------------------------------------------------------------
@@ -151,9 +151,9 @@ def test_delta_buffer_grows_when_current_state_exceeds_initial_buffer_capacity()
 
     assert model.current_state_array.shape[0] > initial_buffer_rows
 
-    total_n_before = model.current_state_array[:, model._n_idx].sum()
+    total_n_before = model.current_state()["N"].sum()
     model.do_timestep(dt=1.0)  # mayt trigger a buffer resize rather than crash
-    total_n_after = model.current_state_array[:, model._n_idx].sum()
+    total_n_after = model.current_state()["N"].sum()
 
     assert model._delta_buffer.shape[0] > initial_buffer_rows
     assert total_n_after == pytest.approx(total_n_before)  # a transition rule conserves total population
@@ -321,8 +321,10 @@ def test_history_time_advances_every_step_when_no_rule_produces_deltas():
     for _ in range(4):
         model.do_timestep(dt=1.0)
 
-    assert sorted(model.full_epi()["T"].unique()) == [0.0, 1.0, 2.0, 3.0, 4.0]
-    assert len({id(state) for state in model._full_epi_list}) == len(model._full_epi_list)  # no history entry is the same array object as another
+    history = model.full_epi()
+    assert sorted(history["T"].unique()) == [0.0, 1.0, 2.0, 3.0, 4.0]
+    assert len(history) == 5  # one row per time point: an earlier history entry was not overwritten by a later one
+    assert history.groupby("T")["N"].sum().tolist() == pytest.approx([100.0] * 5)
 
 
 @pytest.mark.parametrize("make_rules", [lambda: [_infection_rule(), _susceptible_to_infected_rule()], lambda: [_susceptible_to_infected_rule(), _infection_rule()]], ids=["no-operation-first", "no-operation-last"])
