@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, validate_call
 
+from tabularepimdl._engine.aggregation import aggregate_states
 from tabularepimdl._validators.rule_validation.instantiate_rules import instantiate_rules
 from tabularepimdl._validators.yaml_file_processing.yaml_load import load_yaml
 from tabularepimdl.Rule import Rule
@@ -740,45 +741,9 @@ class EpiModel_Vec_Encode_1_5(BaseModel):
                 logger.debug("write_cursor and num_current is equal. go to next ruleset")
                 continue
 
-            # 3. FAST GROUPING: Only process the populated part of the buffer
-            active_buffer = self._delta_buffer[:write_cursor, :]
-            # active_buffer = active_buffer[np.argsort(active_buffer[:, 2])] #debug
-            logger.debug("before grouping, active_buffer\n %s", active_buffer)
-
-            # Extract grouping columns and cast to int64 for hashing
-            # (Assuming your encoded categories can be cleanly cast to integers)
-            group_cols: np.ndarray = active_buffer[:, self._grouping_col_idx].astype(np.int64)
-            logger.debug("grouping col arrays\n %s", group_cols)
-
-            # THE MAGIC TRICK: View the 2D integer array as a 1D array of raw bytes.
-            # This allows np.unique to bypass lexsort and run incredibly fast on 1D data.
-            group_cols_1d = np.ascontiguousarray(group_cols).view(np.dtype((np.void, group_cols.dtype.itemsize * group_cols.shape[1]))).ravel()
-
-            _, unique_indices, inverse_indices = np.unique(group_cols_1d, return_index=True, return_inverse=True)
-            logger.debug("unique value inverse idx %s", inverse_indices)
-
-            # 4. FAST AGGREGATION: Use bincount to sum 'N' based on inverse indices
-            sum_N = np.bincount(inverse_indices, weights=active_buffer[:, self._n_idx])
-
-            # Re-extract the unique combinations from the original buffer
-            unique_groups = active_buffer[unique_indices][:, self._grouping_col_idx]
-
-            # Max 'T' handling (Assuming you just want the global max T so far)
-            global_max_t: float = np.max(active_buffer[:, self._t_idx])
-            max_T_col = np.full(len(sum_N), global_max_t)
-
-            # 5. Reconstruct the new current_state
-            # (Adjust column indices below based on your actual _col_idx_map structure)
-            new_state = np.zeros((len(sum_N), active_buffer.shape[1]), dtype=np.float64)
-            new_state[:, self._grouping_col_idx] = unique_groups
-            new_state[:, self._n_idx] = sum_N
-            new_state[:, self._t_idx] = max_T_col
-            logger.debug("new_state is:\n %s", new_state)
-
-            # remove all rows where column N has a value of 0
+            # 3. Group the populated part of the buffer, sum N per group and drop rows where N is 0
             logger.debug("current array id: %s", id(self.current_state_array))
-            self.current_state_array = new_state[new_state[:, self._n_idx] != 0]  # new memory location
-            # self.current_state_array = self.current_state_array[np.argsort(self.current_state_array[:, 3])] #debug
+            self.current_state_array = aggregate_states(self._delta_buffer, write_cursor, self._grouping_col_idx, self._n_idx, self._t_idx)  # new memory location
             logger.debug("after grouping & dropping 0s, before adding dt, current array\n %s \n %s", self.current_state_array, id(self.current_state_array))
 
             # if ruleset is not self.rules[-1]: #debug
