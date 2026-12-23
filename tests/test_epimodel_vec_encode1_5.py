@@ -120,8 +120,8 @@ def test_reset_to_restore_initial_state():
 def test_add_new_data_appends_a_row():
     model = EpiModel_Vec_Encode_1_5(init_state=_init_state(), rules=[[_transition_rule()]])
     new_data = pd.DataFrame({"InfState": ["R"], "N": [5.0], "T": [0]})
-    updated = model.add_new_data_to_current_state(new_data)
-    assert updated.shape[0] == 3  # 2 original rows + 1 new row
+    model.add_new_data_to_current_state(new_data)
+    assert model.current_state().shape[0] == 3  # 2 original rows + 1 new row
 
 
 def test_add_new_data_wrong_column_count_raises():
@@ -145,11 +145,11 @@ def test_delta_buffer_grows_when_current_state_exceeds_initial_buffer_capacity()
     model = EpiModel_Vec_Encode_1_5(init_state=_init_state(), rules=[[_transition_rule()]])
     initial_buffer_rows = model._delta_buffer.shape[0]
 
-    # grow current_state_array well past the initial buffer size which is computed at construction time
+    # grow the current state well past the initial buffer size which is computed at construction time
     for i in range(10):
         model.add_new_data_to_current_state(pd.DataFrame({"InfState": ["S"], "N": [1.0 + i], "T": [0]}))
 
-    assert model.current_state_array.shape[0] > initial_buffer_rows
+    assert model.current_state().shape[0] > initial_buffer_rows
 
     total_n_before = model.current_state()["N"].sum()
     model.do_timestep(dt=1.0)  # mayt trigger a buffer resize rather than crash
@@ -259,13 +259,13 @@ def test_rules_only_engine_cannot_add_new_data(rules_yaml_file):
 def test_add_new_data_unknown_category_raises(category):
     """The category value in new data's InfState column does not match the initial data's category value."""
     model = EpiModel_Vec_Encode_1_5(init_state=_init_state(), rules=[[_transition_rule()]])
-    rows_before = model.current_state_array.shape[0]
+    rows_before = model.current_state().shape[0]
 
     with pytest.raises(ValueError, match="Invalid categories in column 'InfState'"):
         model.add_new_data_to_current_state(pd.DataFrame({"InfState": [category], "N": [5.0], "T": [0]}))
 
-    assert model.current_state_array.shape[0] == rows_before  # nothing was added
-    assert not np.isnan(model.current_state_array).any()
+    assert model.current_state().shape[0] == rows_before  # nothing was added
+    assert not model.current_state().isna().any().any()
 
 
 def test_add_new_data_accepts_a_subset_of_existing_categories():
@@ -294,7 +294,7 @@ def test_add_new_data_does_not_change_grouping_columns():
     model.add_new_data_to_current_state(pd.DataFrame({"InfState": ["I"], "Age": ["adult"], "N": [3.0], "T": [0]}))
 
     assert model._grouping_cols == grouping_cols_before
-    assert model.current_state_array.shape[0] == 3
+    assert model.current_state().shape[0] == 3
 
 
 # ---------------------------------------------------------------------------
