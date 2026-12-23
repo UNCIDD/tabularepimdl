@@ -4,7 +4,6 @@ Buffer layout used in these tests: columns [InfState, Age, N, T] -> grouping_idx
 """
 
 import numpy as np
-import pytest
 
 from tabularepimdl._engine.aggregation import aggregate_states
 
