@@ -7,9 +7,10 @@ from typing import Any, Literal, Self
 
 import numpy as np
 import pandas as pd
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, validate_call
+from pydantic import BaseModel, ConfigDict, PrivateAttr, field_validator, validate_call
 
 from tabularepimdl._engine.aggregation import aggregate_states
+from tabularepimdl._engine.history import EpidemicHistory
 from tabularepimdl._validators.rule_validation.instantiate_rules import instantiate_rules
 from tabularepimdl._validators.yaml_file_processing.yaml_load import load_yaml
 from tabularepimdl.Rule import Rule
@@ -25,8 +26,6 @@ class EpiModel_Vec_Encode_1_5(BaseModel):
     Args:
         init_state: A pandas DataFrame with the initial epidemic fields such as infection state, grouping state, population size and time.
                     It must have at minimum columns `'T'` and `'N'`.
-        current_state_array: A numpy array represents the current epidemic state.
-        full_epi_array: A numpy array contains full epidemic history.
         rules: A list of epidemic rules that represents the epidemic process. Must be a flat list or a list of lists. E.g. [[B], [SI, ST], [W]]
         stoch_policy: Whether the entire epidemic process is rule based or centralized with stochastic.
 
@@ -43,10 +42,11 @@ class EpiModel_Vec_Encode_1_5(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True, validate_assignment=True,)
 
     init_state: pd.DataFrame | None = None
-    current_state_array: np.ndarray = Field(default_factory=lambda: np.array([]))
-    full_epi_array: np.ndarray = Field(default_factory=lambda: np.array([]))
     rules: list[list[Rule]]
     stoch_policy: Literal["rule_based", "stochastic"] = "rule_based"
+
+    # the current epidemic state as an encoded array; users read it as a DataFrame through current_state()
+    _current_state_array: np.ndarray = PrivateAttr(default_factory=lambda: np.array([]))
 
 
     # columns listed in the input data, separating column N and T from other columns
@@ -73,10 +73,10 @@ class EpiModel_Vec_Encode_1_5(BaseModel):
     _t_idx: int = PrivateAttr(default=None)  # e.g. _t_idx=2
     _grouping_col_idx: list[int] = PrivateAttr(default_factory=list)  # e.g. infstate, x, y, z = [0, 3, 4, 5]
 
-    # full epi list to contain full epi array
-    _full_epi_list: list[np.ndarray] = PrivateAttr(default_factory=list)
+    # epidemic history: one encoded state array per time point
+    _full_epi_history: EpidemicHistory = PrivateAttr(default_factory=EpidemicHistory)
 
-    # initial current_state_array, used to save the initial current_state_array
+    # initial _current_state_array, used to save the initial _current_state_array
     _initial_current_state_array: np.ndarray = PrivateAttr(default_factory=lambda: np.array([]))
 
     # new data flag, used for identifying if the added new data to current state has value changed or remained
@@ -193,7 +193,7 @@ class EpiModel_Vec_Encode_1_5(BaseModel):
         3. update column domain values
         4. set up model's internal attributes
         5. initialize current_state_arrays
-        6. initialize full_epi_array.
+        6. initialize the full epidemic history.
 
         Log Warnings: 
             If no data is provided to the model, warn users that init_state is None
@@ -215,11 +215,11 @@ class EpiModel_Vec_Encode_1_5(BaseModel):
         self._setup_internal_attributes(input_data=self.init_state)  # set up all internal attributes
         self._encode_rule_level_categorical_states()  # encode each rule's column categorical states
 
-        self.current_state_array = self._convert_input_data_to_arrays(input_data=self.init_state)  # [-8:-4] #initalize current_state_array only
+        self._current_state_array = self._convert_input_data_to_arrays(input_data=self.init_state)  # [-8:-4] #initalize _current_state_array only
         logger.debug("init state\n %s", self.init_state)
-        logger.debug("initial converted current state array\n %s \n %s", self.current_state_array, self.current_state_array.shape)
+        logger.debug("initial converted current state array\n %s \n %s", self._current_state_array, self._current_state_array.shape)
         self._save_initial_current_state_array()
-        self._initalize_full_epi_array()  # initalize full_epi_array only
+        self._initalize_full_epi_array()  # start the full epidemic history from the initial state
 
         self._initialize_preallocated_buffer()  # set up pre-allocated buffer
 
@@ -231,7 +231,7 @@ class EpiModel_Vec_Encode_1_5(BaseModel):
     def _initialize_preallocated_buffer(self) -> None:
         logger.debug("initial _delta buffer\n %s", self._delta_buffer)
 
-        buffer_cols = self.current_state_array.shape[1]
+        buffer_cols = self._current_state_array.shape[1]
         logger.debug("buff cols num: %s", buffer_cols)
 
         rule_flat_list = [item for sublist in self.rules for item in sublist]
@@ -240,8 +240,8 @@ class EpiModel_Vec_Encode_1_5(BaseModel):
         self._max_expansion_factor = sum(rule.expansion_factor for rule in rule_flat_list)
         logger.debug("max_expansion_factor: %s", self._max_expansion_factor)
 
-        # buffer_initial_rows = self.current_state_array.shape[0] * self._max_expansion_factor #the initial number of rows needed in buffer
-        buffer_initial_rows = self.current_state_array.shape[0] + (self.current_state_array.shape[0] * self._max_expansion_factor)  # the initial number of rows needed in buffer
+        # buffer_initial_rows = self._current_state_array.shape[0] * self._max_expansion_factor #the initial number of rows needed in buffer
+        buffer_initial_rows = self._current_state_array.shape[0] + (self._current_state_array.shape[0] * self._max_expansion_factor)  # the initial number of rows needed in buffer
         logger.debug("buff rows num: %s", buffer_initial_rows)
 
         self._delta_buffer = np.empty((buffer_initial_rows, buffer_cols), dtype=np.float64)  # preallocate a result array
@@ -464,7 +464,7 @@ class EpiModel_Vec_Encode_1_5(BaseModel):
 
     def _convert_input_data_to_arrays(self, input_data: pd.DataFrame) -> np.ndarray:  # might be benificial to add array args to the method and return current_state and full_epi
         """
-        Convert init_state DataFrame to Numpy array. Save the array to current_state_array.
+        Convert init_state DataFrame to Numpy array. Save the array to _current_state_array.
 
         Args:
             input_data: A pandas DataFrame of the initial state.
@@ -477,9 +477,9 @@ class EpiModel_Vec_Encode_1_5(BaseModel):
         # n_values = self.init_state['N'].to_numpy()
         # t_values = self.init_state['T'].to_numpy()
 
-        # self.current_state_array = np.column_stack((infstate_values, n_values, t_values))
-        # self.current_state_array = self.current_state_array.astype(np.float64)
-        logger.debug("converted input array\n %s", self.current_state_array)
+        # self._current_state_array = np.column_stack((infstate_values, n_values, t_values))
+        # self._current_state_array = self._current_state_array.astype(np.float64)
+        logger.debug("converted input array\n %s", self._current_state_array)
 
         # process each column individually (including N and T) and build a current_state array without modifying original init_state
         # by default, column N and T should already be numerical values and verified in model instantiation stage
@@ -498,21 +498,21 @@ class EpiModel_Vec_Encode_1_5(BaseModel):
 
     def _save_initial_current_state_array(self) -> None:
         """
-        After init_state DataFrame is converted to current_state_array, save the array's initial values.
+        After init_state DataFrame is converted to _current_state_array, save the array's initial values.
         """
-        self._initial_current_state_array = self.current_state_array.copy()
+        self._initial_current_state_array = self._current_state_array.copy()
 
 
-    def _initalize_full_epi_array(self) -> np.ndarray:
+    def _initalize_full_epi_array(self) -> None:
         """
-        Initialize full_epi_array with initial current_state_array.
+        Start the full epidemic history from the initial _current_state_array.
+        """
+        self._full_epi_history.reset(self._initial_current_state_array)  # make the initial _current_state_array the 1st element of the history
 
-        Returns:
-            A Numpy array of initial state of the input data saved in the full epi array.
-        """
-        self._full_epi_list = [self._initial_current_state_array]  # make current_state_array the 1st elment in full_epi_array
-        self.full_epi_array = np.vstack(self._full_epi_list)
-        return self.full_epi_array
+    @property
+    def _full_epi_list(self) -> list[np.ndarray]:
+        """Read-only list of the recorded history arrays. Kept because the example notebooks read it; use `full_epi()` instead."""
+        return self._full_epi_history.states
 
 
     def _covnert_list_of_arrays_to_df(self, list_of_arr: list[np.ndarray]) -> pd.DataFrame:
@@ -528,8 +528,7 @@ class EpiModel_Vec_Encode_1_5(BaseModel):
         # _full_epi_list could be used to replace list_of_arr and remove the this argument from method definition
         if len(list_of_arr) == 0:  # return empty dataframe if input list of arrays is empty
             return pd.DataFrame(columns=self._init_state_col_order)
-        self.full_epi_array = np.vstack(list_of_arr)
-        df_reconstructed = pd.DataFrame(self.full_epi_array, columns=self._init_state_col_order)
+        df_reconstructed = pd.DataFrame(np.vstack(list_of_arr), columns=self._init_state_col_order)
 
         for col in self._inverse_grouping_col_map:  # convert grouping col's numeric values to domain values (not including N and T)
             df_reconstructed[col] = df_reconstructed[col].astype(np.float64).map(self._inverse_grouping_col_map[col])
@@ -538,14 +537,14 @@ class EpiModel_Vec_Encode_1_5(BaseModel):
 
     def current_state(self) -> pd.DataFrame:
         """
-        Convert current_state_array from array to pandas dataframe with original input data column names.
+        Convert _current_state_array from array to pandas dataframe with original input data column names.
 
         Returns:
             A pandas DataFrame containing current state values.
         """
-        if len(self.current_state_array) == 0:
+        if len(self._current_state_array) == 0:
             return pd.DataFrame(columns=self._init_state_col_order)
-        df_constructed_current_state = pd.DataFrame(self.current_state_array, columns=self._init_state_col_order)
+        df_constructed_current_state = pd.DataFrame(self._current_state_array, columns=self._init_state_col_order)
 
         for col in self._inverse_grouping_col_map:  # convert grouping col's numeric values to domain values (not including N and T)
             df_constructed_current_state[col] = df_constructed_current_state[col].astype(np.float64).map(self._inverse_grouping_col_map[col])
@@ -554,15 +553,14 @@ class EpiModel_Vec_Encode_1_5(BaseModel):
 
     def full_epi(self) -> pd.DataFrame:
         """
-        Convert _full_epi_list from a list of array to pandas dataframe with original input data column names.
+        Convert the recorded epidemic history from arrays to a pandas dataframe with original input data column names.
 
         Returns:
             A pandas DataFrame containing full epidemic history.
         """
-        if len(self._full_epi_list) == 0:
+        if len(self._full_epi_history) == 0:
             return pd.DataFrame(columns=self._init_state_col_order)
-        self.full_epi_array = np.vstack(self._full_epi_list)
-        df_reconstructed_full_epi = pd.DataFrame(self.full_epi_array, columns=self._init_state_col_order)
+        df_reconstructed_full_epi = pd.DataFrame(self._full_epi_history.as_array(), columns=self._init_state_col_order)
 
         for col in self._inverse_grouping_col_map:  # convert grouping col's numeric values to domain values (not including N and T)
             df_reconstructed_full_epi[col] = df_reconstructed_full_epi[col].astype(np.float64).map(self._inverse_grouping_col_map[col])
@@ -571,22 +569,21 @@ class EpiModel_Vec_Encode_1_5(BaseModel):
 
     def Reset(self):
         """
-        Reset the values of current_state_array and full_epi_array to be the init_state values.
-        only call back initial_current_state_array value and invoke _initalize_full_epi_array().
+        Reset the current state and the full epidemic history to be the init_state values.
+        only call back _initial_current_state_array value and invoke _initalize_full_epi_array().
         """
-        self.current_state_array = self._initial_current_state_array.copy()
+        self._current_state_array = self._initial_current_state_array.copy()
         self._initalize_full_epi_array()
 
 
-    def add_new_data_to_current_state(self, new_data: pd.DataFrame) -> np.ndarray:
+    def add_new_data_to_current_state(self, new_data: pd.DataFrame) -> None:
         """
-        Add new data to the current state of epidemics. The input is a pandas Dataframe, the output is a Numpy array.
+        Add new data to the current state of epidemics. The input is a pandas Dataframe.
+
+        Does not return a value. The current state including the new data is available afterward via `current_state()`.
 
         Args:
             new_data: a pandas DataFrame of new data point to be used in simulations such as a new infected person.
-
-        Returns:
-            A Numpy array containing the current state plus the new data.
 
         Raises:
             RuntimeError: If the init_state is None.
@@ -651,18 +648,16 @@ class EpiModel_Vec_Encode_1_5(BaseModel):
             # convert input new data to array and save it
             self._new_data_array = self._convert_input_data_to_arrays(input_data=new_data)
             logger.debug("new data array\n %s", self._new_data_array)
-            logger.debug("current state array\n %s", self.current_state_array)
-            # flip new_data_flag to False and add new data to current_state_array
+            logger.debug("current state array\n %s", self._current_state_array)
+            # flip new_data_flag to False and add new data to _current_state_array
             self._new_data_flag = False
-            self.current_state_array = np.vstack([self.current_state_array, self._new_data_array])
-            logger.debug("vec after adding new data, current array\n %s", self.current_state_array)
+            self._current_state_array = np.vstack([self._current_state_array, self._new_data_array])
+            logger.debug("vec after adding new data, current array\n %s", self._current_state_array)
 
         elif self._new_data_array.size != 0:
-            self.current_state_array = np.vstack([self.current_state_array, self._new_data_array])
+            self._current_state_array = np.vstack([self._current_state_array, self._new_data_array])
         else:
             pass
-
-        return self.current_state_array
 
 
     def do_timestep(self, dt: float = 1.0) -> None:
@@ -675,16 +670,16 @@ class EpiModel_Vec_Encode_1_5(BaseModel):
 
         Notes:
             Does not return a value. The updated state is available afterward via
-            `current_state_array` / `current_state()`, and the appended history via `full_epi()`.
+            `current_state()`, and the appended history via `full_epi()`.
         """
         if self.init_state is None:
             raise RuntimeError("No initial state data is provided, please provide initial state data.")
 
         for ruleset in self.rules:
             logger.debug("1. vec current ruleset: %s", ruleset)
-            logger.debug("vec current state\n %s", self.current_state_array)
+            logger.debug("vec current state\n %s", self._current_state_array)
             # write_cursor = 0 #reset cursor
-            num_current = self.current_state_array.shape[0]  # current_state_array_row_size
+            num_current = self._current_state_array.shape[0]  # current_state_array_row_size
             if num_current == 0:
                 continue
 
@@ -699,12 +694,12 @@ class EpiModel_Vec_Encode_1_5(BaseModel):
             # keeping memory allocations mathematically rare and extremely fast.
             if self._delta_buffer.shape[0] < buffer_required_rows:
                 new_size = max(int(buffer_required_rows), self._delta_buffer.shape[0] * 2)
-                self._delta_buffer = np.empty((new_size, self.current_state_array.shape[1]), dtype=np.float64)
+                self._delta_buffer = np.empty((new_size, self._current_state_array.shape[1]), dtype=np.float64)
                 logger.debug("new delta buffer triggered. Size: %s", self._delta_buffer.shape)
 
             # 2. Put current state at the VERY START of the buffer
             # This avoids needing np.vstack later.
-            self._delta_buffer[:num_current, :] = self.current_state_array
+            self._delta_buffer[:num_current, :] = self._current_state_array
             write_cursor = num_current
             logger.debug("num current: %s", num_current)
             logger.debug("start new ruleset, write_curor: %s", write_cursor)
@@ -719,10 +714,10 @@ class EpiModel_Vec_Encode_1_5(BaseModel):
                 logger.debug("buff slice\n %s", buff_slice)
                 # encoded_data_index_map = self._build_index_map() #build encoded data index for each data column of input data at rule level -- _build_index_map was never implemented
                 if self.stoch_policy == "rule_based":
-                    rule_deltas = rule.get_deltas(current_state=self.current_state_array, col_idx_map=self._col_idx_map, result_buffer=buff_slice, dt=dt)
+                    rule_deltas = rule.get_deltas(current_state=self._current_state_array, col_idx_map=self._col_idx_map, result_buffer=buff_slice, dt=dt)
                 else:
                     rule_deltas = rule.get_deltas(
-                        current_state=self.current_state_array, col_idx_map=self._col_idx_map, result_buffer=buff_slice, dt=dt, stochastic=(self.stoch_policy == "stochastic")
+                        current_state=self._current_state_array, col_idx_map=self._col_idx_map, result_buffer=buff_slice, dt=dt, stochastic=(self.stoch_policy == "stochastic")
                     )
                 logger.debug("rule deltas\n %s", rule_deltas)
                 logger.debug("in rule After loop preallocation buffer\n %s", self._delta_buffer)
@@ -742,19 +737,18 @@ class EpiModel_Vec_Encode_1_5(BaseModel):
                 continue
 
             # 3. Group the populated part of the buffer, sum N per group and drop rows where N is 0
-            logger.debug("current array id: %s", id(self.current_state_array))
-            self.current_state_array = aggregate_states(self._delta_buffer, write_cursor, self._grouping_col_idx, self._n_idx, self._t_idx)  # new memory location
-            logger.debug("after grouping & dropping 0s, before adding dt, current array\n %s \n %s", self.current_state_array, id(self.current_state_array))
+            logger.debug("current array id: %s", id(self._current_state_array))
+            self._current_state_array = aggregate_states(self._delta_buffer, write_cursor, self._grouping_col_idx, self._n_idx, self._t_idx)  # new memory location
+            logger.debug("after grouping & dropping 0s, before adding dt, current array\n %s \n %s", self._current_state_array, id(self._current_state_array))
 
             # if ruleset is not self.rules[-1]: #debug
             logger.debug("-------next ruleset--------")
         logger.debug("all rulesets done, for loop ends")
 
-        # When no ruleset produced deltas, current_state_array is still the array stored in the history by the previous step. Copy it before adding dt so earlier history entries are not modified in place.
-        self.current_state_array = self.current_state_array.copy()
-        self.current_state_array[:, self._t_idx] = self.current_state_array[:, self._t_idx] + dt
-        logger.debug("add dt, engine vec1_5 final current_state_array:\n %s", self.current_state_array)
+        # When no ruleset produced deltas, _current_state_array is still the array the previous step (or the caller) left in place. Copy it so adding dt does not modify that array in place.
+        self._current_state_array = self._current_state_array.copy()
+        self._current_state_array[:, self._t_idx] = self._current_state_array[:, self._t_idx] + dt
+        logger.debug("add dt, engine vec1_5 final _current_state_array:\n %s", self._current_state_array)
 
         # append the updated current state to the epidemic history no matter if there is deltas generated, history should capture all timesteps
-        self._full_epi_list.append(self.current_state_array)  # this is a list of arrays
-        logger.debug("full epi list\n %s", self._full_epi_list)
+        self._full_epi_history.append(self._current_state_array)
